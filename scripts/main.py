@@ -1,211 +1,278 @@
-"""
-Complete FastAPI backend for Virtual Try-On System
-This is your main.py file that should be run with: uvicorn main:app --reload --host 0.0.0.0 --port 8000
-"""
+    import os
+    os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"  # Suppress TensorFlow Lite logs
 
-import cv2
-import numpy as np
-from fastapi import FastAPI, Query
-from fastapi.responses import StreamingResponse
-from fastapi.middleware.cors import CORSMiddleware
-from typing import Optional
-import mediapipe as mp
+    import cv2
+    import mediapipe as mp
+    import numpy as np
+    from fastapi import FastAPI
+    from fastapi.responses import StreamingResponse
+    from fastapi.middleware.cors import CORSMiddleware
+    from pydantic import BaseModel
 
-app = FastAPI(title="Virtual Try-On API", version="1.0.0")
+    app = FastAPI()
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["http://localhost:3000"],  # React app URL
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+    # Allow frontend (React) to access backend
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],  # for production set ["http://localhost:3000"]
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
-mp_pose = mp.solutions.pose
-pose = mp_pose.Pose(static_image_mode=False, min_detection_confidence=0.5, min_tracking_confidence=0.5)
+    # -------------------------------
+    # Clothing Selection Model
+    # -------------------------------
+    class ClothingSelection(BaseModel):
+        gender: str = "male"
+        top: str = "m_shirt1"
+        bottom: str = "m_pant"
+        dress: str = "none"
 
-# Global variables for clothing
-top_type = "shirt"
-bottom_type = "pant"
-top_img = None
-bottom_img = None
+    # Global clothing selection state
+    current_selection = ClothingSelection()
 
-cap = cv2.VideoCapture(0)
+    # -------------------------------
+    # Clothing Paths (updated for gendered IDs)
+    # -------------------------------
+    clothing_paths = {
+        # MALE
+        "m_shirt1": "./database/male/shirt1.png",
+        "m_shirt2": "./database/male/shirt2.png",
+        "m_polo": "./database/male/polo.png",
+        "m_kurta": "./database/male/kurta.png",
+        "m_pant": "./database/male/pant.png",
+        "m_pajama": "./database/male/pajama.png",
+        "m_full_suit": "./database/male/full_suit.png",
 
-def load_clothing_image(clothing_type, category):
-    """Load clothing image from database folder"""
-    try:
-        path = f"./database/{clothing_type}.png"
-        img = cv2.imread(path, cv2.IMREAD_UNCHANGED)
-        if img is None:
-            print(f"Warning: Could not load {path}")
-            # Create a placeholder image if file not found
-            img = np.zeros((200, 200, 4), dtype=np.uint8)
-            img[:, :, 3] = 128  # Semi-transparent
-        return img
-    except Exception as e:
-        print(f"Error loading {clothing_type}: {e}")
-        return np.zeros((200, 200, 4), dtype=np.uint8)
+        # FEMALE
+        "f_blouse": "./database/female/blouse.png",
+        "f_tunic": "./database/female/tunic.png",
+        "f_skirt": "./database/female/skirt.png",
+        "f_jeans": "./database/female/jeans.png",
+        "f_sundress": "./database/female/sundress.png",
+        "f_gown": "./database/female/gown.png",
+    }
 
-def overlay_clothing(frame, pose_landmarks):
-    """Overlay clothing on the detected pose"""
-    global top_img, bottom_img
-    
-    if pose_landmarks is None:
+    def load_clothing_images():
+        global top_img, bottom_img, dress_img, top_type, bottom_type, dress_type, gender_type
+        gender_type = current_selection.gender
+        top_type = current_selection.top
+        bottom_type = current_selection.bottom
+        dress_type = current_selection.dress
+
+        top_path = clothing_paths.get(top_type)
+        bottom_path = clothing_paths.get(bottom_type)
+        dress_path = clothing_paths.get(dress_type, None)
+
+        top_img = cv2.imread(top_path, cv2.IMREAD_UNCHANGED) if top_path else None
+        bottom_img = cv2.imread(bottom_path, cv2.IMREAD_UNCHANGED) if bottom_path else None
+        dress_img = cv2.imread(dress_path, cv2.IMREAD_UNCHANGED) if dress_path else None
+
+        if top_img is None and top_type != "none":
+            print(f"⚠️ Top cloth not found at {top_path}, using placeholder")
+            top_img = np.zeros((200, 200, 4), dtype=np.uint8)
+        if bottom_img is None and bottom_type != "none":
+            print(f"⚠️ Bottom cloth not found at {bottom_path}, using placeholder")
+            bottom_img = np.zeros((200, 200, 4), dtype=np.uint8)
+        if dress_type != "none" and dress_img is None:
+            print(f"⚠️ Dress not found at {dress_path}, using placeholder")
+            dress_img = np.zeros((300, 300, 4), dtype=np.uint8)
+
+    # Initialize clothing images
+    load_clothing_images()
+
+    # -------------------------------
+    # Mediapipe Pose
+    # -------------------------------
+    mp_pose = mp.solutions.pose
+    pose = mp_pose.Pose(
+        static_image_mode=False,
+        model_complexity=1,
+        enable_segmentation=False,
+        min_detection_confidence=0.5
+    )
+
+    landmark_names = {
+        "l_shoulder": 11, "r_shoulder": 12,
+        "l_hip": 23, "r_hip": 24,
+        "l_knee": 25, "r_knee": 26,
+        "l_toe": 31, "r_toe": 32
+    }
+
+    # -------------------------------
+    # Overlay Helper
+    # -------------------------------
+    def overlay_transparent(background, overlay, x, y):
+        h, w = overlay.shape[:2]
+        if x >= background.shape[1] or y >= background.shape[0]:
+            return background
+        if x < 0:
+            overlay = overlay[:, -x:]; w = overlay.shape[1]; x = 0
+        if y < 0:
+            overlay = overlay[-y:, :]; h = overlay.shape[0]; y = 0
+        if x + w > background.shape[1]:
+            w = background.shape[1] - x; overlay = overlay[:, :w]
+        if y + h > background.shape[0]:
+            h = background.shape[0] - y; overlay = overlay[:h, :]
+
+        if overlay.shape[2] < 4:
+            return background
+
+        overlay_img = overlay[:, :, :3]
+        mask = overlay[:, :, 3:] / 255.0
+        roi = background[y:y+h, x:x+w]
+        if roi.shape[:2] != overlay_img.shape[:2]:
+            return background
+        blended = (1.0 - mask) * roi + mask * overlay_img
+        background[y:y+h, x:x+w] = blended.astype(np.uint8)
+        return background
+
+    # -------------------------------
+    # Cloth Placement
+    # -------------------------------
+    def place_cloth(frame, cloth_img, cloth_type, get_point):
+        if cloth_img is None or cloth_type == "none":
+            return frame
+
+        # Male and female use same overlay rules — only cloth image changes
+        if any(tag in cloth_type for tag in ["pant", "jeans", "pajama", "tunic"]):
+            l_hip, r_hip = get_point("l_hip"), get_point("r_hip")
+            l_toe, r_toe = get_point("l_toe"), get_point("r_toe")
+
+            hip_w = np.linalg.norm(np.array(r_hip) - np.array(l_hip))
+            leg_h = np.linalg.norm(np.array(l_toe) - np.array(l_hip))
+
+            new_w = int(hip_w * 2.2)
+            new_h = int(leg_h * 1.1)
+
+            resized = cv2.resize(cloth_img, (new_w, new_h))
+            cx = int((l_hip[0] + r_hip[0]) / 2 - new_w / 2)
+            cy = int(min(l_hip[1], r_hip[1]))
+
+            return overlay_transparent(frame, resized, cx, cy)
+
+        elif any(tag in cloth_type for tag in ["shirt", "polo", "blouse", "kurta"]):
+            l_sh, r_sh = get_point("l_shoulder"), get_point("r_shoulder")
+            l_hip, r_hip = get_point("l_hip"), get_point("r_hip")
+
+            shoulder_w = np.linalg.norm(np.array(r_sh) - np.array(l_sh))
+            torso_h = np.linalg.norm(np.array(l_hip) - np.array(l_sh))
+
+            new_w = int(shoulder_w * 2.0)
+            new_h = int(torso_h * 1.4)
+
+            resized = cv2.resize(cloth_img, (new_w, new_h))
+            cx = int((l_sh[0] + r_sh[0]) / 2 - new_w / 2)
+            cy = int(min(l_sh[1], r_sh[1])) - int(new_h * 0.15)
+
+            return overlay_transparent(frame, resized, cx, cy)
+
+        elif any(tag in cloth_type for tag in ["full_suit", "sundress", "gown","skirt"]):
+            l_sh, r_sh = get_point("l_shoulder"), get_point("r_shoulder")
+            l_toe, r_toe = get_point("l_toe"), get_point("r_toe")
+
+            shoulder_w = np.linalg.norm(np.array(r_sh) - np.array(l_sh))
+            dress_h = np.linalg.norm(np.array(l_toe) - np.array(l_sh)) * 1.1
+            dress_w = shoulder_w * 4.0
+
+            resized = cv2.resize(cloth_img, (int(dress_w), int(dress_h)))
+            cx = int((l_sh[0] + r_sh[0]) / 2 - dress_w / 2)
+            cy = int(min(l_sh[1], r_sh[1])) - int(dress_h * 0.14)
+
+            return overlay_transparent(frame, resized, cx, cy)
+
         return frame
-    
-    h, w, _ = frame.shape
-    
-    # Get key landmarks
-    landmarks = pose_landmarks.landmark
-    
-    # Overlay top clothing (shirt)
-    if top_img is not None:
-        # Get shoulder landmarks
-        left_shoulder = landmarks[mp_pose.PoseLandmark.LEFT_SHOULDER]
-        right_shoulder = landmarks[mp_pose.PoseLandmark.RIGHT_SHOULDER]
-        
-        # Calculate position and size for top
-        shoulder_width = int(abs(right_shoulder.x - left_shoulder.x) * w * 1.5)
-        shoulder_height = int(shoulder_width * 1.2)
-        
-        center_x = int((left_shoulder.x + right_shoulder.x) * w / 2)
-        center_y = int((left_shoulder.y + right_shoulder.y) * h / 2)
-        
-        # Resize and overlay top
-        if shoulder_width > 0 and shoulder_height > 0:
-            top_resized = cv2.resize(top_img, (shoulder_width, shoulder_height))
-            
-            # Calculate overlay position
-            x1 = max(0, center_x - shoulder_width // 2)
-            y1 = max(0, center_y - shoulder_height // 4)
-            x2 = min(w, x1 + shoulder_width)
-            y2 = min(h, y1 + shoulder_height)
-            
-            # Adjust resized image if needed
-            if x2 - x1 != shoulder_width or y2 - y1 != shoulder_height:
-                top_resized = cv2.resize(top_resized, (x2 - x1, y2 - y1))
-            
-            # Overlay with alpha blending
-            if top_resized.shape[2] == 4:  # Has alpha channel
-                alpha = top_resized[:, :, 3] / 255.0
-                for c in range(3):
-                    frame[y1:y2, x1:x2, c] = (1 - alpha) * frame[y1:y2, x1:x2, c] + alpha * top_resized[:, :, c]
-    
-    # Overlay bottom clothing (pants)
-    if bottom_img is not None:
-        # Get hip landmarks
-        left_hip = landmarks[mp_pose.PoseLandmark.LEFT_HIP]
-        right_hip = landmarks[mp_pose.PoseLandmark.RIGHT_HIP]
-        
-        # Calculate position and size for bottom
-        hip_width = int(abs(right_hip.x - left_hip.x) * w * 1.8)
-        hip_height = int(hip_width * 1.5)
-        
-        center_x = int((left_hip.x + right_hip.x) * w / 2)
-        center_y = int((left_hip.y + right_hip.y) * h / 2)
-        
-        # Resize and overlay bottom
-        if hip_width > 0 and hip_height > 0:
-            bottom_resized = cv2.resize(bottom_img, (hip_width, hip_height))
-            
-            # Calculate overlay position
-            x1 = max(0, center_x - hip_width // 2)
-            y1 = max(0, center_y)
-            x2 = min(w, x1 + hip_width)
-            y2 = min(h, y1 + hip_height)
-            
-            # Adjust resized image if needed
-            if x2 - x1 != hip_width or y2 - y1 != hip_height:
-                bottom_resized = cv2.resize(bottom_resized, (x2 - x1, y2 - y1))
-            
-            # Overlay with alpha blending
-            if bottom_resized.shape[2] == 4:  # Has alpha channel
-                alpha = bottom_resized[:, :, 3] / 255.0
-                for c in range(3):
-                    frame[y1:y2, x1:x2, c] = (1 - alpha) * frame[y1:y2, x1:x2, c] + alpha * bottom_resized[:, :, c]
-    
-    return frame
 
-def gen_frames():
-    """Generate video frames with clothing overlay"""
-    while True:
-        success, frame = cap.read()
-        if not success:
-            break
-        
-        # Flip frame horizontally for mirror effect
-        frame = cv2.flip(frame, 1)
-        
-        # Convert BGR to RGB for MediaPipe
-        rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        
-        # Process pose detection
-        results = pose.process(rgb_frame)
-        
-        # Overlay clothing if pose is detected
+    # -------------------------------
+    # Cloth Overlay Pipeline
+    # -------------------------------
+    def cloth_overlay(frame):
+        h, w = frame.shape[:2]
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        results = pose.process(rgb)
+
         if results.pose_landmarks:
-            frame = overlay_clothing(frame, results.pose_landmarks)
-        
-        # Encode frame
-        ret, buffer = cv2.imencode('.jpg', frame)
-        frame = buffer.tobytes()
-        
-        yield (b'--frame\r\n'
-               b'Content-Type: image/jpeg\r\n\r\n' + frame + b'\r\n')
+            lm = results.pose_landmarks.landmark
+            def get_point(name):
+                idx = landmark_names[name]
+                return int(lm[idx].x * w), int(lm[idx].y * h)
 
-top_img = load_clothing_image(top_type, "top")
-bottom_img = load_clothing_image(bottom_type, "bottom")
+            orig_frame = frame.copy()
 
-@app.get("/")
-def read_root():
-    """Root endpoint"""
-    return {"message": "Virtual Try-On API is running!"}
+            if dress_type != "none":
+                frame = place_cloth(frame, dress_img, dress_type, get_point)
+            else:
+                frame = place_cloth(frame, bottom_img, bottom_type, get_point)
+                frame = place_cloth(frame, top_img, top_type, get_point)
 
-@app.get("/video_feed")
-def video_feed(
-    top: Optional[str] = Query("shirt", description="Top clothing type"),
-    bottom: Optional[str] = Query("pant", description="Bottom clothing type")
-):
-    """Video feed endpoint with dynamic clothing selection"""
-    global top_type, bottom_type, top_img, bottom_img
-    
-    # Update clothing if changed
-    if top != top_type:
-        top_type = top
-        top_img = load_clothing_image(top, "top")
-        print(f"Changed top to: {top}")
-    
-    if bottom != bottom_type:
-        bottom_type = bottom
-        bottom_img = load_clothing_image(bottom, "bottom")
-        print(f"Changed bottom to: {bottom}")
-    
-    return StreamingResponse(gen_frames(), media_type="multipart/x-mixed-replace; boundary=frame")
+            # ✅ Neck restore
+            l_sh = get_point("l_shoulder")
+            r_sh = get_point("r_shoulder")
+            neck_center = ((l_sh[0] + r_sh[0]) // 2, min(l_sh[1], r_sh[1]) - 55)
 
-@app.get("/clothing-options")
-def get_clothing_options():
-    """Get available clothing options"""
-    return {
-        "tops": ["shirt", "fullsleeve", "tshirt", "hoodie"],
-        "bottoms": ["pant", "skirt", "shorts", "jeans"]
-    }
+            mask = np.zeros(frame.shape[:2], dtype=np.uint8)
+            neck_width = abs(r_sh[0] - l_sh[0]) // 5
+            neck_height = neck_width
 
-@app.get("/status")
-def get_status():
-    """Get current status"""
-    return {
-        "status": "running",
-        "current_top": top_type,
-        "current_bottom": bottom_type,
-        "camera_connected": cap.isOpened()
-    }
+            cv2.ellipse(mask, neck_center, (neck_width, neck_height),
+                        0, 0, 180, 255, -1)
 
-if __name__ == "__main__":
-    import uvicorn
-    print("Starting Virtual Try-On API...")
-    print("Make sure to:")
-    print("1. Install dependencies: pip install fastapi uvicorn opencv-python mediapipe numpy")
-    print("2. Create ./database/ folder with clothing images (shirt.png, pant.png, etc.)")
-    print("3. Run with: uvicorn main:app --reload --host 0.0.0.0 --port 8000")
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+            frame[mask == 255] = orig_frame[mask == 255]
+
+        return frame
+
+    # -------------------------------
+    # Video Stream
+    # -------------------------------
+    def gen_frames():
+        cap = cv2.VideoCapture(0)
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+            frame = cv2.flip(frame, 1)
+            frame = cloth_overlay(frame)
+            _, buffer = cv2.imencode('.jpg', frame)
+            yield (b'--frame\r\n'
+                b'Content-Type: image/jpeg\r\n\r\n' + buffer.tobytes() + b'\r\n')
+
+    @app.post("/update_clothing")
+    async def update_clothing(selection: ClothingSelection):
+        global current_selection
+        current_selection = selection
+        load_clothing_images()
+        return {
+            "status": "success",
+            "gender": selection.gender,
+            "top": selection.top,
+            "bottom": selection.bottom,
+            "dress": selection.dress
+        }
+
+    @app.get("/health")
+    async def health_check():
+        return {
+            "status": "connected",
+            "clothing": {
+                "gender": current_selection.gender,
+                "top": current_selection.top,
+                "bottom": current_selection.bottom,
+                "dress": current_selection.dress
+            }
+        }
+
+    @app.get("/video_feed")
+    def video_feed():
+        return StreamingResponse(gen_frames(), media_type="multipart/x-mixed-replace; boundary=frame")
+
+    @app.get("/")
+    def root():
+        return StreamingResponse(gen_frames(), media_type="multipart/x-mixed-replace; boundary=frame")
+
+    if __name__ == "__main__":
+        import uvicorn
+        print("🚀 Starting Virtual Try-On Backend...")
+        print("📹 Camera feed available at: http://localhost:8000/video_feed")
+        print("🔧 Health check at: http://localhost:8000/health")
+        uvicorn.run(app, host="0.0.0.0", port=8000)
